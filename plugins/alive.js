@@ -1,9 +1,9 @@
-// .alive — premium Zero MD status card with native actions and audio.
+// .alive — premium Ganuwa XMD status card with native actions and audio.
 import { formatUptime } from './_utils.js';
 import { spawn } from 'node:child_process';
 import ffmpegPath from 'ffmpeg-static';
 
-const ALIVE_IMAGE_URL = 'https://pomf2.lain.la/f/z1cjo9x8.jpg';
+const ALIVE_IMAGE_URL = process.env.BRAND_IMAGE_URL || 'https://file.dnuz.top/lztmvz.jpeg';
 const ALIVE_AUDIO_URL = 'https://pomf2.lain.la/f/hn8lbzok.mp3';
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 18 * 1024 * 1024;
@@ -55,7 +55,7 @@ async function downloadAsset(url, maxBytes) {
     const response = await fetch(url, {
         redirect: 'follow',
         signal: AbortSignal.timeout(15000),
-        headers: { 'user-agent': 'Zero-MD/1.0' },
+        headers: { 'user-agent': 'Ganuwa-XMD/1.0' },
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const declaredLength = Number(response.headers.get('content-length') || 0);
@@ -68,7 +68,7 @@ async function downloadAsset(url, maxBytes) {
 export default {
     name: 'alive',
     aliases: ['online', 'bot'],
-    desc: 'Show Zero MD online status',
+    desc: 'Show Ganuwa XMD online status',
     ownerOnly: false,
 
     async run({ sock, jid, m, config, prefix, state }) {
