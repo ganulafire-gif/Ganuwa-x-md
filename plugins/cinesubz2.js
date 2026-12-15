@@ -1,0 +1,630 @@
+// GOD VOIP MD — CineSubz v1.1.0 API plugin
+// Separate command: .cz2 | Does not modify the legacy .cz plugin.
+import { getPluginSessionKey } from '../lib/plugin-session.js';
+import { sendCineSubzVideo } from '../lib/cinesubz-delivery.js';
+
+const BASE = 'https://cz-dnuz.vercel.app';
+const API_KEY = process.env.CINESUBZ_API_KEY || '';
+const TTL = 30 * 60 * 1000;
+const sessions = new Map();
+let sequence = 0;
+
+const clean = (value, max = 180) => String(value ?? '')
+  .replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, ' ')
+  .replace(/<[^>]*>/g, ' ')
+  .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&')
+  .replace(/&#8217;|&#039;/g, "'")
+  .replace(/[\u0000-\u001f\u007f]/g, ' ')
+  .replace(/\s+/g, ' ').trim().slice(0, max);
+const bold = value => '*' + clean(value, 300) + '*';
+const say = (c, text) => c.reply(text);
+async function react(c, emoji) {
+  try { await c.sock.sendMessage(c.jid, { react: { text: emoji, key: c.m.key } }); } catch {}
+}
+const sessionKey = c => getPluginSessionKey(c);
+
+function getSession(c) {
+  const key = sessionKey(c);
+  const value = sessions.get(key);
+  if (!value || Date.now() - value.at > TTL) {
+    sessions.delete(key);
+    return null;
+  }
+  value.at = Date.now();
+  return value;
+}
+function setSession(c, value) {
+  sessions.set(sessionKey(c), { ...value, id: ++sequence, at: Date.now() });
+  if (sessions.size > 800) {
+    const oldest = [...sessions.entries()].sort((a, b) => a[1].at - b[1].at).slice(0, 150);
+    for (const [key] of oldest) sessions.delete(key);
+  }
+}
+async function prompt(c, text) {
+  const session = getSession(c);
+  const id = session?.id;
+  const sent = await say(c, text);
+  const current = getSession(c);
+  if (current && current.id === id) {
+    sessions.set(sessionKey(c), { ...current, promptId: sent?.key?.id || null, at: Date.now() });
+  }
+  return sent;
+}
+
+async function api(endpoint, params = {}, { keyRequired = true, timeout = 60000 } = {}) {
+  if (keyRequired && !API_KEY) {
+    throw new Error('CINESUBZ_API_KEY GitHub Secret එක configure කරලා නැහැ. GitHub → Settings → Secrets and variables → Actions වෙත යන්න.');
+  }
+  const url = new URL(BASE + endpoint);
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== '') url.searchParams.set(key, String(value));
+  }
+  const headers = { Accept: 'application/json', 'User-Agent': 'GOD-VOIP-MD-CineSubz2/1.1.0' };
+  if (keyRequired) headers['x-api-key'] = API_KEY;
+  let response;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      response = await fetch(url, { headers, signal: AbortSignal.timeout(timeout), redirect: 'follow' });
+    } catch (error) {
+      if (error?.name === 'TimeoutError' || error?.name === 'AbortError' || /timed? ?out|abort/i.test(error?.message || '')) {
+        throw new Error('CineSubz API timeout (' + Math.round(timeout / 1000) + 's) at ' + endpoint + '. API server එක ප්‍රමාදයි; ටිකකින් නැවත try කරන්න.');
+      }
+      throw error;
+    }
+    if (![500, 502, 503, 504].includes(response.status) || attempt === 2) break;
+    await new Promise(resolve => setTimeout(resolve, 350 * (attempt + 1)));
+  }
+  const raw = await response.text();
+  let body;
+  try { body = JSON.parse(raw); } catch { throw new Error('CineSubz API valid JSON response එකක් ලබාදුන්නේ නැහැ (HTTP ' + response.status + ').'); }
+  if (!response.ok || body?.success === false || body?.status === false || body?.error) {
+    const message = body?.message || body?.error?.message || body?.error || 'API request failed';
+    throw new Error(clean(message, 220) + ' (HTTP ' + response.status + ')');
+  }
+  return body;
+}
+function rootData(body) {
+  return body?.data ?? body?.result ?? body?.results ?? body;
+}
+function objectsDeep(value, output = [], depth = 0, seen = new Set()) {
+  if (!value || typeof value !== 'object' || depth > 7 || seen.has(value)) return output;
+  seen.add(value);
+  if (!Array.isArray(value)) output.push(value);
+  for (const child of Array.isArray(value) ? value : Object.values(value)) {
+    if (child && typeof child === 'object') objectsDeep(child, output, depth + 1, seen);
+  }
+  return output;
+}
+function arraysByKeys(value, keys) {
+  const wanted = new Set(keys.map(x => x.toLowerCase()));
+  for (const object of objectsDeep(value)) {
+    for (const [key, child] of Object.entries(object)) {
+      if (wanted.has(key.toLowerCase()) && Array.isArray(child) && child.length) return child;
+    }
+  }
+  return [];
+}
+function firstText(objects, keys) {
+  for (const object of objects) {
+    if (!object || typeof object !== 'object') continue;
+    for (const key of keys) {
+      const value = object[key];
+      if (typeof value === 'string' || typeof value === 'number') {
+        if (String(value).trim()) return String(value);
+      }
+    }
+  }
+  return '';
+}
+function safeHttp(value) {
+  try {
+    const url = new URL(String(value || ''));
+    if (url.protocol !== 'https:' || url.username || url.password) return '';
+    const host = url.hostname.toLowerCase();
+    if (host === 'localhost' || host.endsWith('.localhost') || host === '::1') return '';
+    const ip = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (ip) {
+      const [a, b] = ip.slice(1).map(Number);
+      if (ip.slice(1).some(n => n > 255) || a === 0 || a === 10 || a === 127 ||
+        (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 168) || a >= 224) return '';
+    }
+    return url.toString();
+  } catch { return ''; }
+}
+function pageUrl(item) {
+  if (typeof item === 'string') return safeHttp(item);
+  if (!item || typeof item !== 'object') return '';
+  for (const key of ['page_url', 'pageUrl', 'detail_url', 'detailUrl', 'episode_url', 'episodeUrl', 'download_page', 'downloadPage', 'href', 'link', 'url']) {
+    const url = safeHttp(item[key]);
+    if (url) return url;
+  }
+  return '';
+}
+function titleOf(item) {
+  return clean(firstText([item], ['title', 'name', 'show_title', 'movie_title', 'original_title']) || 'Untitled', 150);
+}
+function normaliseRecords(list, kind) {
+  const seen = new Set();
+  return list.map(item => {
+    if (typeof item === 'string') return { title: item, url: safeHttp(item), kind };
+    const url = pageUrl(item);
+    return { ...item, title: titleOf(item), url, kind };
+  }).filter(item => item.url && !seen.has(item.url) && seen.add(item.url)).slice(0, 15);
+}
+function searchRecords(data) {
+  const movies = normaliseRecords(arraysByKeys(data, ['movies', 'movie_results', 'movieResults']), 'movie');
+  const shows = normaliseRecords(arraysByKeys(data, ['tvshows', 'tv_shows', 'shows', 'series', 'tv_results']), 'tv');
+  if (movies.length || shows.length) return { movies, shows };
+  const generic = Array.isArray(data) ? data : arraysByKeys(data, ['results', 'items', 'data', 'list']);
+  const records = normaliseRecords(generic, 'movie');
+  return {
+    movies: records.filter(x => !/tv|series|show/i.test(String(x.type || x.category || ''))),
+    shows: records.filter(x => /tv|series|show/i.test(String(x.type || x.category || '')))
+  };
+}
+function qualityName(item) {
+  if (typeof item === 'string') return clean(item, 120);
+  return clean(firstText([item], ['quality', 'label', 'name', 'resolution', 'title', 'type', 'info']) || 'Available quality', 120);
+}
+function qualityKey(item) {
+  const label = qualityName(item);
+  const match = label.match(/(2160|1440|1080|720|576|480|360|240)\s*p?/i);
+  return match ? match[1] + 'p' : label.toLowerCase();
+}
+function sizeOf(item) {
+  if (!item || typeof item !== 'object') return '';
+  const direct = firstText([item], ['file_size', 'filesize', 'size', 'fileSize', 'filesize_text']);
+  if (direct) return clean(direct, 40);
+  const bytes = Number(item.size_bytes || item.bytes || item.content_length || 0);
+  if (bytes > 0) return (bytes / 1024 / 1024).toFixed(2) + ' MB';
+  return '';
+}
+function directUrlFrom(data) {
+  const keys = ['direct_url', 'directUrl', 'mp4_url', 'mp4Url', 'cdn_url', 'cdnUrl', 'download_url', 'downloadUrl', 'file_url', 'fileUrl', 'src'];
+  for (const object of objectsDeep(data)) {
+    for (const key of keys) {
+      const url = safeHttp(object[key]);
+      if (url && (/\.(mp4|m4v)(?:$|[?#])/i.test(url) || /cdn|storage|stream|media/i.test(new URL(url).hostname))) return url;
+    }
+  }
+  for (const object of objectsDeep(data)) {
+    for (const key of ['url', 'link', 'href']) {
+      const url = safeHttp(object[key]);
+      if (url && /\.(mp4|m4v)(?:$|[?#])/i.test(url)) return url;
+    }
+  }
+  return '';
+}
+function qualityRecords(data) {
+  const list = Array.isArray(data) ? data : arraysByKeys(data, ['qualities', 'downloads', 'download_options', 'downloadOptions', 'options', 'links', 'servers', 'players', 'files']);
+  const seen = new Set();
+  return list.map(item => {
+    if (typeof item === 'string') return { quality: item, url: safeHttp(item) };
+    return {
+      ...item,
+      quality: qualityName(item),
+      url: pageUrl(item),
+      size: sizeOf(item)
+    };
+  }).filter(item => (item.url || item.quality) && !seen.has(qualityKey(item)) && seen.add(qualityKey(item))).slice(0, 20);
+}
+function seasonRecords(data) {
+  const seasons = arraysByKeys(data, ['seasons']);
+  return seasons.map((season, index) => {
+    const episodes = arraysByKeys(season, ['episodes', 'items', 'results']);
+    return {
+      ...season,
+      number: firstText([season], ['season_number', 'season_no', 'season', 'number']) || String(index + 1),
+      title: titleOf(season),
+      episodes: episodes.map((episode, i) => ({
+        ...episode,
+        number: firstText([episode], ['episode_number', 'episode_no', 'number']) || String(i + 1),
+        title: titleOf(episode),
+        url: pageUrl(episode)
+      })).filter(ep => ep.url)
+    };
+  }).filter(season => season.episodes.length);
+}
+function numbered(list, render) {
+  return list.map((item, index) => '*' + (index + 1) + '.* ' + render(item)).join('\n');
+}
+function posterFrom(item) {
+  const keys = ['poster', 'poster_url', 'posterUrl', 'image', 'image_url', 'imageUrl', 'thumbnail', 'thumbnail_url', 'thumbnailUrl', 'cover', 'cover_url'];
+  for (const object of objectsDeep(item)) {
+    for (const key of keys) {
+      const value = object?.[key];
+      const candidate = typeof value === 'string' ? value : value?.url || value?.src || '';
+      const url = safeHttp(candidate);
+      if (url && !/\.(mp4|mkv|mp3|zip|pdf)(?:$|[?#])/i.test(url)) return url;
+    }
+  }
+  return '';
+}
+async function promptWithButtons(c, text, labels = [], cards = [], options = {}) {
+  const session = getSession(c), id = session?.id;
+  const sections = Array.isArray(options.sections) ? options.sections.map(section => ({ title: clean(section.title, 40), rows: (section.rows || []).slice(0, 10).map((row, index) => ({ id: row.id, title: clean(String(index + 1) + '. Select', 24), description: clean([row.title, row.description].filter(Boolean).join(' • '), 72) })) })).filter(section => section.rows.length) : [];
+  const rows = labels.slice(0, 10).map((label, index) => {
+    const value = String(label).replace(/^\d+\.\s*/, ''), parts = value.split(' — ');
+    return { id: 'cz2:' + id + ':' + (index + 1), title: clean((index + 1) + '. ' + parts[0], 24), description: clean(parts.slice(1).join(' — ') || value, 72) };
+  });
+  const nativeFlow = sections.length ? [{ text: options.buttonText || 'Select Title', sections }] : rows.length ? [{ text: options.buttonText || 'Select Title', sections: [{ title: options.sectionTitle || 'Available Options', rows }] }] : [];
+  const payload = { ...(options.image ? { image: { url: options.image }, caption: text } : { text }), footer: '✦ GOD VOIP MD', ...(nativeFlow.length ? { nativeFlow } : {}), ...(cards.length ? { cards: cards.slice(0, 10) } : {}) };
+  let sent;
+  try { sent = await c.sock.sendMessage(c.jid, payload, { quoted: c.m }); }
+  catch (error) {
+    console.warn('[CINESUBZ2 MENU] Interactive payload unavailable; sending numbered fallback:', clean(error.message, 120));
+    const optionRows = sections.length ? sections.flatMap(section => section.rows) : rows;
+    const optionsText = optionRows.map((row, index) =>
+      (index + 1) + '. ' + row.title + (row.description ? ' — ' + row.description : '')
+    );
+    sent = await c.sock.sendMessage(c.jid, { text: [text, '', ...optionsText, '', 'Reply with the number to select.'].join('\n'), footer: '✦ GOD VOIP MD' }, { quoted: c.m });
+  }
+  const current = getSession(c); if (current && current.id === id) sessions.set(sessionKey(c), { ...current, promptId: sent?.key?.id || null, at: Date.now() });
+  return sent;
+}
+function searchMenu(query, movies, shows) {
+  return ['*╭━━〔 🎬 CINESUBZ 2 SEARCH 〕━━╮*', '', '🔎 *Search:* ' + bold(query), '📦 *Results:* ' + bold(movies.length + shows.length), '', 'Choose a title from the native list below.', '⏳ Expires in 30 minutes', '*✦ GOD VOIP MD*'].join('\n');
+}
+async function search(c, query, filter = 'all', page = 1) {
+  if (!query && filter === 'all') return say(c, 'Usage: *.cz2 movie name*');
+  const params = { page }; if (query) params.q = query;
+  const endpoint = filter === 'movies' ? '/api/movies' : filter === 'tvshows' ? '/api/tvshows' : filter.startsWith('genre:') ? '/api/genre/' + encodeURIComponent(filter.slice(6)) : '/api/search';
+  const body = await api(endpoint, params), { movies, shows } = searchRecords(rootData(body));
+  const items = [...movies, ...shows].slice(0, 10);
+  if (!items.length) return say(c, '*😕 Results නැහැ. වෙනත් search එකක් උත්සාහ කරන්න.*');
+  setSession(c, { mode: 'results', items });
+  const labels = items.map((item, index) => (index + 1) + '. ' + (item.kind === 'tv' ? '📺 ' : '🎬 ') + item.title);
+  const visibleMovies = items.filter(item => item.kind === 'movie'), visibleShows = items.filter(item => item.kind === 'tv');
+  const current = getSession(c);
+  const sections = [{ title: '🎬 MOVIES', rows: visibleMovies.map(item => ({ id: 'cz2:' + current.id + ':' + (items.indexOf(item) + 1), title: item.title, description: item.year ? String(item.year) : 'Movie' })) }, { title: '📺 TV SERIES', rows: visibleShows.map(item => ({ id: 'cz2:' + current.id + ':' + (items.indexOf(item) + 1), title: item.title, description: 'TV Series' })) }];
+  return promptWithButtons(c, searchMenu(query || (filter === 'movies' ? 'Movies' : filter === 'tvshows' ? 'TV Shows' : filter.slice(6)), visibleMovies, visibleShows), [], [], { image: 'https://file.dnuz.top/f2fuok.jpeg', buttonText: 'Select Title', sections });
+}
+async function openDetails(c, item) {
+  const body = await api('/api/detail', { url: item.url, resolveDownloads: 'true' }, { timeout: 90000 });
+  const data = rootData(body), objects = objectsDeep(data);
+  const title = firstText(objects, ['title', 'name']) || item.title;
+  const year = firstText(objects, ['year', 'release_year', 'release_date', 'releaseDate']);
+  const rating = firstText(objects, ['imdb_rating', 'rating', 'imdbRating', 'vote_average']);
+  const overview = firstText(objects, ['overview', 'description', 'plot', 'synopsis']);
+  const posterRaw = firstText(objects, ['poster', 'poster_url', 'posterUrl', 'image', 'image_url', 'thumbnail']);
+  const poster = safeHttp(posterRaw) || 'https://file.dnuz.top/f2fuok.jpeg';
+  const lines = ['*╭━━〔 🎬 CINESUBZ 2 DETAILS 〕━━╮*', '', bold(title)];
+  if (year) lines.push('📅 *Year:* ' + clean(year, 40));
+  if (rating) lines.push('⭐ *Rating:* ' + clean(rating, 30));
+  const overviewText = clean(overview, 900);
+  const noisyOverview = /online\s*watch|direct\s*download|telegram\s*download|\\?\s*(?:quality|season|episode)/i.test(overviewText);
+  if (overviewText && !noisyOverview) lines.push('', '📝 *Overview:*', overviewText.slice(0, 600));
+  const language = firstText(objects, ['language', 'audio_language', 'subtitle_language']);
+  const duration = firstText(objects, ['duration', 'runtime', 'episode_runtime']);
+  const status = firstText(objects, ['status', 'series_status']);
+  const genres = firstText(objects, ['genres', 'genre', 'category']);
+  const seasonCount = firstText(objects, ['total_seasons', 'season_count', 'number_of_seasons']);
+  if (duration) lines.push('⏱️ *Duration:* ' + clean(duration, 50));
+  if (language) lines.push('🌐 *Language:* ' + clean(language, 60));
+  if (genres) lines.push('🎭 *Genre:* ' + clean(Array.isArray(genres) ? genres.join(', ') : genres, 100));
+  if (status) lines.push('📌 *Status:* ' + clean(status, 50));
+  if (item.kind === 'tv' && seasonCount) lines.push('📚 *Seasons:* ' + clean(seasonCount, 20));
+  let qualities = [];
+  if (item.kind !== 'tv') {
+    qualities = qualityRecords(data);
+    if (!qualities.length) {
+      for (const endpoint of ['/api/qualities', '/api/all-downloads', '/api/player', '/api/player-resolveall']) {
+        try { const fallback = await api(endpoint, { url: item.url }); qualities = qualityRecords(rootData(fallback)); if (qualities.length) break; }
+        catch (error) { console.error('[CINESUBZ2 QUALITY DISCOVERY]', endpoint, clean(error.message, 140)); }
+      }
+    }
+    if (qualities.length) {
+      qualities = qualities.slice(0, 9);
+      lines.push('', '*⬇️ SELECT DOWNLOAD QUALITY*', 'Choose a resolution from the list below.');
+      setSession(c, { mode: 'qualities', title, sourceUrl: item.url, qualities, detailText: lines.join('\n'), detailPoster: poster, hasDetailsOption: true });
+    } else lines.push('', '❌ Download qualities are not available.');
+  }
+  lines.push('', '✦ *GOD VOIP MD*');
+  const session = getSession(c);
+  const rows = item.kind !== 'tv' && qualities.length
+    ? [...qualities.map((q, i) => ({ id: 'cz2:' + session.id + ':' + (i + 1), title: clean('🎥 ' + q.quality, 24), description: clean(q.size || 'File size unavailable', 72) })), { id: 'cz2:' + session.id + ':10', title: 'ℹ️ Movie Details Card', description: 'View full movie information' }]
+    : [];
+  const nativeFlow = rows.length ? [{ text: 'Select Quality', sections: [{ title: 'Download Options', rows }] }] : [];
+  let sent;
+  try { sent = await c.sock.sendMessage(c.jid, { image: { url: poster }, caption: lines.join('\n'), footer: '✦ GOD VOIP MD', ...(nativeFlow.length ? { nativeFlow } : {}) }, { quoted: c.m }); }
+  catch (error) { sent = await c.sock.sendMessage(c.jid, { text: lines.join('\n'), footer: '✦ GOD VOIP MD', ...(nativeFlow.length ? { nativeFlow } : {}) }, { quoted: c.m }); }
+  const current = getSession(c);
+  if (current && sent?.key?.id) sessions.set(sessionKey(c), { ...current, promptId: sent.key.id, at: Date.now() });
+  if (item.kind === 'tv') {
+    const seasons = seasonRecords(data);
+    if (!seasons.length) return say(c, '*❌ මේ series එකේ seasons/episodes API response එකේ නැහැ.*');
+    setSession(c, { mode: 'tv', title, seasons, choices: seasons });
+    const currentTv = getSession(c);
+    const rows = seasons.slice(0, 10).map((season, index) => ({ id: 'cz2:' + currentTv.id + ':' + (index + 1), title: 'Season ' + clean(season.number, 8), description: season.episodes.length + ' Episodes' }));
+    return promptWithButtons(c, '*📺 ' + bold(title) + '*\n\nChoose a season to view its episodes.', [], [], { buttonText: 'Select Season', sections: [{ title: '📺 SEASONS', rows }] });
+  }
+  return true;
+}
+function qualityMenu(title, qualities) {
+  return ['*╭━━〔 🎥 SELECT QUALITY 〕━━╮*', '', bold(title), '', 'Choose a resolution from the list below.', '*✦ GOD VOIP MD*'].join('\n');
+}
+async function episodeQualities(c, episode, title) {
+  const body = await api('/api/episode', { url: episode.url }, { timeout: 60000 });
+  let qualities = qualityRecords(rootData(body));
+  if (!qualities.length) {
+    for (const endpoint of ['/api/qualities', '/api/player', '/api/player-resolveall', '/api/all-downloads']) {
+      try { const fallback = await api(endpoint, { url: episode.url }); qualities = qualityRecords(rootData(fallback)); if (qualities.length) break; }
+      catch (error) { console.error('[CINESUBZ2 EPISODE QUALITY]', endpoint, clean(error.message, 140)); }
+    }
+  }
+  if (!qualities.length) return say(c, '*❌ Episode එකට qualities නැහැ.*');
+  setSession(c, { mode: 'qualities', title: title + ' — S' + (episode.seasonNumber || '') + 'E' + episode.number, sourceUrl: episode.url, qualities: qualities.slice(0, 10) });
+  return promptWithButtons(c, qualityMenu(episode.title, qualities), qualities.slice(0, 10).map(q => '🎥 ' + q.quality + ' — ' + (q.size || 'File size unavailable')), [], { buttonText: 'Select Quality', sectionTitle: 'Download Options' });
+}
+async function resolveSelected(c, session, selected) {
+  const quality = selected.quality || qualityName(selected);
+  const source = selected.url || session.sourceUrl;
+  if (!source) throw new Error('Quality source URL එක හමු වුණේ නැහැ.');
+  // Use the selected quality exactly; never silently fall back to a lower resolution.
+  const params = { url: source, quality };
+  let body = await api('/api/player-resolve', params);
+  let direct = directUrlFrom(rootData(body));
+  if (!direct) {
+    body = await api('/api/player', params);
+    direct = directUrlFrom(rootData(body));
+  }
+  if (!direct) {
+    body = await api('/api/player-resolveall', { url: source });
+    const options = qualityRecords(rootData(body));
+    const exact = options.find(item => qualityKey(item) === qualityKey(selected));
+    if (exact) direct = directUrlFrom(exact) || safeHttp(exact.url);
+  }
+  if (!direct) {
+    body = await api('/api/download', { url: source });
+    direct = directUrlFrom(rootData(body));
+  }
+  if (!direct) throw new Error('Selected quality ' + quality + ' එකට direct MP4 link එක API එකෙන් ලැබුණේ නැහැ.');
+  return { url: direct, quality, size: selected.size || sizeOf(selected), name: clean(session.title || 'CineSubz Video', 100) };
+}
+async function sendSelected(c, session, selected) {
+  await say(c, '⏳ *' + bold(session.title) + '*\n🎥 Quality: ' + bold(selected.quality) + '\n🔗 Direct MP4 link එක resolve කරනවා…');
+  const media = await resolveSelected(c, session, selected);
+  const fileName = clean(media.name, 90).replace(/[\\/:*?"<>|]/g, '_') + '.mp4';
+  const caption = '🎬 *' + clean(session.title, 140) + '*\n🎥 *Quality:* ' + clean(media.quality, 100) +
+    (media.size ? '\n💾 *Size:* ' + clean(media.size, 50) : '') + '\n✦ *GOD VOIP MD*';
+  await sendCineSubzVideo(c.sock, c.jid, c.m, media, fileName, caption, session.detailPoster || posterFrom(session));
+  await react(c, '⬆️');
+}
+async function prepareSeason(c, session, season) {
+  const list = season.episodes;
+  const lines = ['*📦 Checking Season ' + clean(season.number, 8) + ' qualities…*'];
+  await say(c, lines.join('\n'));
+  const prepared = [];
+  for (const episode of list) {
+    try {
+      const body = await api('/api/episode', { url: episode.url }, { timeout: 60000 });
+      const qualities = qualityRecords(rootData(body));
+      if (qualities.length) prepared.push({ episode, qualities });
+    } catch (error) {
+      console.error('[CINESUBZ2 EPISODE]', clean(error.message, 160));
+    }
+  }
+  if (!prepared.length) return say(c, '*❌ Season එකේ download qualities හමු වුණේ නැහැ.*');
+  const common = prepared[0].qualities.filter(q => prepared.every(entry => entry.qualities.some(other => qualityKey(other) === qualityKey(q))));
+  if (!common.length) return say(c, '*❌ සියලුම episodes වලට පොදු quality එකක් නැහැ.*');
+  setSession(c, { mode: 'bulk', title: session.title, season, prepared, qualities: common });
+  return promptWithButtons(c, qualityMenu(session.title + ' — Season ' + season.number, common), common.slice(0, 10).map(q => '🎥 ' + q.quality + ' — ' + (q.size || 'File size unavailable')), [], { buttonText: 'Select Quality', sectionTitle: 'Download Options' });
+}
+async function deliverSeason(c, session, quality) {
+  let sent = 0;
+  const failed = [];
+  await say(c, '📦 *Season ' + clean(session.season.number, 8) + ' delivery starting…*\n🎥 Quality: ' + bold(quality.quality) + '\n📺 Episodes: ' + session.prepared.length);
+  for (const entry of session.prepared) {
+    try {
+      const exact = entry.qualities.find(item => qualityKey(item) === qualityKey(quality));
+      if (!exact) throw new Error('Selected quality is unavailable; no downgrade made.');
+      const episodeSession = { title: session.title + ' — S' + session.season.number + 'E' + entry.episode.number, sourceUrl: exact.url || entry.episode.url };
+      const media = await resolveSelected(c, episodeSession, exact);
+      const filename = clean(episodeSession.title, 90).replace(/[\\/:*?"<>|]/g, '_') + '.mp4';
+      const delivery = await sendCineSubzVideo(c.sock, c.jid, c.m, media, filename, '📺 *' + clean(session.title, 120) + '*\n🎞️ Episode: ' + clean(entry.episode.number, 8) + '\n🎥 Quality: ' + clean(media.quality, 80) + '\n✦ GOD VOIP MD', session.detailPoster || posterFrom(entry.episode));
+      if (delivery.sent) sent++;
+      else failed.push('E' + entry.episode.number + ': ' + (delivery.tooLarge ? 'File exceeds 2 GB' : 'WhatsApp upload failed'));
+    } catch (error) {
+      failed.push('E' + entry.episode.number + ': ' + clean(error.message, 120));
+    }
+  }
+  const report = ['*📦 SEASON DELIVERY REPORT*', '🎥 Quality: ' + bold(quality.quality), '✅ Sent: ' + sent + '/' + session.prepared.length];
+  if (failed.length) report.push('❌ Failed: ' + failed.length, ...failed.slice(0, 12).map(x => '• ' + x));
+  report.push('*✦ GOD VOIP MD*');
+  await react(c, '⬆️');
+  await say(c, report.join('\n'));
+}
+async function showEpisodePage(c, session, page = 0) {
+  const pageSize = 8;
+  const start = page * pageSize;
+  const pageEpisodes = session.season.episodes.slice(start, start + pageSize);
+  const choices = [
+    ...(page === 0 ? [{ type: 'bulk', season: session.season }] : []),
+    ...pageEpisodes.map(episode => ({ type: 'episode', episode, season: session.season }))
+  ];
+  const hasNext = start + pageSize < session.season.episodes.length;
+  if (hasNext) choices.push({ type: 'next', page: page + 1 });
+  setSession(c, { mode: 'tv_episodes', title: session.title, season: session.season, choices, page });
+  const current = getSession(c);
+  const rows = choices.map((choice, index) => choice.type === 'bulk'
+    ? { id: 'cz2:' + current.id + ':' + (index + 1), title: '📦 All Episodes', description: 'Download complete season' }
+    : choice.type === 'next'
+      ? { id: 'cz2:' + current.id + ':' + (index + 1), title: '➡️ More Episodes', description: 'Continue to next episode list' }
+      : { id: 'cz2:' + current.id + ':' + (index + 1), title: 'Episode ' + clean(choice.episode.number, 8), description: clean(choice.episode.title || 'Select episode', 70) });
+  return promptWithButtons(c, '*📺 ' + bold(session.title) + ' — Season ' + clean(session.season.number, 8) + '*\n\nChoose an episode or download the complete season.', [], [], { buttonText: 'Select Episode', sections: [{ title: '🎞️ EPISODES ' + (page + 1), rows }] });
+}
+async function choose(c, number) {
+  const session = getSession(c);
+  if (!session) return false;
+  await react(c, '⬇️');
+  if (session.mode === 'results') {
+    const item = session.items[number - 1];
+    if (!item) return say(c, '*❌ Invalid result number.*'), true;
+    await openDetails(c, item);
+    return true;
+  }
+  if (session.mode === 'tv') {
+    const season = session.seasons[number - 1];
+    if (!season) return say(c, '*❌ Invalid season number.*'), true;
+    return showEpisodePage(c, { title: session.title, season }, 0);
+  }
+  if (session.mode === 'tv_episodes') {
+    const choice = session.choices[number - 1];
+    if (!choice) return say(c, '*❌ Invalid episode number.*'), true;
+    if (choice.type === 'next') return showEpisodePage(c, session, choice.page);
+    if (choice.type === 'bulk') await prepareSeason(c, session, choice.season);
+    else await episodeQualities(c, { ...choice.episode, seasonNumber: choice.season.number }, session.title);
+    return true;
+  }
+  if (session.mode === 'qualities' && session.hasDetailsOption && number === 10) {
+    const caption = (session.detailText || ('*🎬 ' + bold(session.title) + '*')) + '\n\n✦ *GOD VOIP MD*';
+    await c.sock.sendMessage(c.jid, { image: { url: session.detailPoster || 'https://file.dnuz.top/f2fuok.jpeg' }, caption }, { quoted: c.m });
+    return true;
+  }
+  if (session.mode === 'qualities') {
+    const selected = session.qualities[number - 1];
+    if (!selected) return say(c, '*❌ Invalid quality number.*'), true;
+    await sendSelected(c, session, selected);
+    return true;
+  }
+  if (session.mode === 'bulk') {
+    const selected = session.qualities[number - 1];
+    if (!selected) return say(c, '*❌ Invalid quality number.*'), true;
+    await deliverSeason(c, session, selected);
+    return true;
+  }
+  return false;
+}
+async function replySelection(c, value) {
+  const session = getSession(c);
+  if (!session) return false;
+  const button = value.match(/^cz2:(\d+):(\d{1,3})$/);
+  if (button && Number(button[1]) !== session.id) return false;
+  if (!button && !/^\d{1,3}$/.test(value)) return false;
+
+  // Baileys/WhatsApp may omit quoted stanza metadata on self-chat replies,
+  // and some message types wrap contextInfo differently. The active session
+  // is already scoped to this chat (and participant in groups), so only reject
+  // a reply when WhatsApp supplies a stanzaId that points to another prompt.
+  let message = c.m?.message || {};
+  let context = {};
+  for (let i = 0; i < 8 && message; i++) {
+    context =
+      message.extendedTextMessage?.contextInfo ||
+      message.imageMessage?.contextInfo ||
+      message.videoMessage?.contextInfo ||
+      message.documentMessage?.contextInfo ||
+      message.buttonsResponseMessage?.contextInfo ||
+      message.templateButtonReplyMessage?.contextInfo ||
+      message.listResponseMessage?.contextInfo ||
+      message.interactiveResponseMessage?.contextInfo ||
+      {};
+    if (context.stanzaId) break;
+    const next = message.ephemeralMessage?.message ||
+      message.viewOnceMessage?.message ||
+      message.viewOnceMessageV2?.message ||
+      message.documentWithCaptionMessage?.message ||
+      message.editedMessage?.message;
+    if (!next) break;
+    message = next;
+  }
+  if (context.stanzaId && session.promptId && context.stanzaId !== session.promptId) return false;
+  if (session.busy) return true;
+  sessions.set(sessionKey(c), { ...session, busy: true, at: Date.now() });
+  try { return await choose(c, button ? Number(button[2]) : Number(value)); }
+  catch (error) {
+    console.error('[CINESUBZ2]', error?.stack || error);
+    await say(c, '*❌ CineSubz 2 error:* ' + bold(error.message || 'Unknown error'));
+    return true;
+  } finally {
+    const current = getSession(c);
+    if (current?.busy) sessions.set(sessionKey(c), { ...current, busy: false, at: Date.now() });
+  }
+}
+function helpText() {
+  return [
+    '*╭━━〔 🍿 CINESUBZ 2 〕━━╮*', '',
+    '*.cz2 Avatar* — Search movies & TV shows',
+    '*.cz2 home* — Trending/home data',
+    '*.cz2 movies [page]* — Movie catalog',
+    '*.cz2 tvshows [page]* — TV catalog',
+    '*.cz2 genre action [page]* — Browse genre',
+    '*.cz2 status* — API live status',
+    '',
+    '🎬 Tap Select Title and choose a result',
+    '📺 Select a season or episode',
+    '🎥 Tap Select Quality to choose resolution',
+    '📥 Receive direct MP4 documents',
+    '*✦ GOD VOIP MD*'
+  ].join('\n');
+}
+export default {
+  name: 'cinesubz2',
+  aliases: ['cz2'],
+  desc: 'CineSubz v1.1.0 API — search, details, seasons, qualities and direct MP4 downloads',
+  ownerOnly: true,
+  async onMessage(context) {
+    let value = String(context.text || '').trim();
+    let message = context.m?.message || {};
+    for (let i = 0; i < 8 && message; i++) {
+      const interactive = message.interactiveResponseMessage?.nativeFlowResponseMessage;
+      if (interactive?.paramsJson) {
+        try {
+          const params = JSON.parse(interactive.paramsJson);
+          const selected = params.id || params.row_id || params.selected_row_id || params.selectedRowId || params.button_id;
+          if (selected) { value = String(selected).trim(); break; }
+        } catch {}
+      }
+      const selected = message.listResponseMessage?.singleSelectReply?.selectedRowId ||
+        message.buttonsResponseMessage?.selectedButtonId ||
+        message.templateButtonReplyMessage?.selectedId;
+      if (selected) { value = String(selected).trim(); break; }
+      message = message.ephemeralMessage?.message || message.viewOnceMessage?.message ||
+        message.viewOnceMessageV2?.message || message.documentWithCaptionMessage?.message ||
+        message.editedMessage?.message;
+      if (!message) break;
+    }
+    return replySelection(context, value);
+  },
+  async run(c) {
+    const raw = String(c.text || '').trim();
+    const parts = raw.split(/\s+/).filter(Boolean);
+    const first = (parts[0] || '').toLowerCase();
+    try {
+      if (!raw || first === 'help') return say(c, helpText());
+      if (first === 'status') {
+        const body = await api('/status/live', {}, { keyRequired: false });
+        const data = rootData(body);
+        const lines = ['*📡 CINESUBZ API STATUS*', ''];
+        for (const object of objectsDeep(data).slice(0, 8)) {
+          for (const [key, value] of Object.entries(object)) {
+            if (['string', 'number', 'boolean'].includes(typeof value)) lines.push('• *' + clean(key, 40) + ':* ' + clean(value, 100));
+          }
+        }
+        return say(c, lines.slice(0, 22).join('\n') + '\n\n*✦ GOD VOIP MD*');
+      }
+      if (first === 'home') {
+        const body = await api('/api/home');
+        const data = rootData(body);
+        const { movies, shows } = searchRecords(data);
+        const items = [...movies, ...shows];
+        if (!items.length) return say(c, '*Home endpoint එකෙන් browseable results හමු වුණේ නැහැ.*');
+        setSession(c, { mode: 'results', items });
+        return promptWithButtons(c, searchMenu('Trending / Home', movies, shows), items.slice(0, 10).map((item, index) => (index + 1) + '. ' + (item.kind === 'tv' ? '📺 ' : '🎬 ') + item.title), [], { image: '${banner}', buttonText: 'Select Title', sectionTitle: 'Trending / Home' });
+      }
+      if (first === 'movies' || first === 'movie') return search(c, '', 'movies', Number(parts[1]) > 0 ? Number(parts[1]) : 1);
+      if (first === 'tvshows' || first === 'tv' || first === 'shows') return search(c, '', 'tvshows', Number(parts[1]) > 0 ? Number(parts[1]) : 1);
+      if (first === 'genre') {
+        const slug = clean(parts[1] || '', 60).toLowerCase().replace(/[^a-z0-9-]/g, '');
+        if (!slug) return say(c, 'Usage: *.cz2 genre action [page]*');
+        return search(c, '', 'genre:' + slug, Number(parts[2]) > 0 ? Number(parts[2]) : 1);
+      }
+      if (/^\d{1,3}$/.test(first)) return replySelection(c, first);
+      return search(c, raw);
+    } catch (error) {
+      console.error('[CINESUBZ2 COMMAND]', error?.stack || error);
+      return say(c, '*❌ CineSubz 2 error:* ' + bold(error.message || 'Unknown error'));
+    }
+  }
+};

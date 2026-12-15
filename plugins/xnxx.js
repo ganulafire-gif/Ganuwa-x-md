@@ -1,0 +1,316 @@
+// GOD VOIP MD — XNXX search + native download-format selector.
+// API response parser follows the user's supplied SASA DEV JSON contract.
+// Requires SASA_DEV_API_KEY in the runtime environment.
+import { getPluginSessionKey } from '../lib/plugin-session.js';
+
+const API_BASE = 'https://sasa-dev-api.xyz';
+const API_KEY = process.env.SASA_DEV_API_KEY || '';
+const TTL = 15 * 60 * 1000;
+const MAX_MEDIA_BYTES = 180 * 1024 * 1024;
+const sessions = new Map();
+const ageAccepted = new Map();
+let sequence = 0;
+
+const clean = (v, max = 180) => String(v ?? '')
+  .replace(/<[^>]*>/g, ' ')
+  .replace(/[\u0000-\u001f\u007f]/g, ' ')
+  .replace(/\s+/g, ' ').trim().slice(0, max);
+const keyOf = c => getPluginSessionKey(c);
+const safeHttps = value => {
+  try {
+    const u = new URL(String(value || ''));
+    return u.protocol === 'https:' && !u.username && !u.password ? u.toString() : '';
+  } catch { return ''; }
+};
+function save(map, key, value) {
+  map.set(key, { ...value, id: ++sequence, at: Date.now() });
+  if (map.size > 400) {
+    for (const [k, v] of map) if (Date.now() - v.at > TTL) map.delete(k);
+    while (map.size > 400) map.delete(map.keys().next().value);
+  }
+}
+function get(map, key) {
+  const v = map.get(key);
+  if (!v || Date.now() - v.at > TTL) { map.delete(key); return null; }
+  v.at = Date.now();
+  return v;
+}
+const say = (c, text) => c.reply(text);
+async function react(c, emoji) {
+  try { await c.sock.sendMessage(c.jid, { react: { text: emoji, key: c.m.key } }); } catch {}
+}
+async function api(endpoint, params) {
+  if (!API_KEY) throw new Error('SASA_DEV_API_KEY runtime secret එක configure කරලා නැහැ.');
+  const url = new URL(endpoint, API_BASE);
+  url.searchParams.set('apikey', API_KEY);
+  for (const [k, v] of Object.entries(params)) url.searchParams.set(k, String(v));
+  const response = await fetch(url, {
+    headers: { accept: 'application/json', 'user-agent': 'GOD-VOIP-MD/1.0' },
+    signal: AbortSignal.timeout(45000),
+    redirect: 'follow'
+  });
+  const raw = await response.text();
+  let body;
+  try { body = JSON.parse(raw); }
+  catch { throw new Error('API JSON response එකක් ලබාදුන්නේ නැහැ (HTTP ' + response.status + ').'); }
+  if (!response.ok || body?.status === false || body?.success === false || body?.error) {
+    throw new Error(clean(body?.message || body?.error || 'API HTTP ' + response.status, 220));
+  }
+  if (body?.status !== true && body?.success !== true) {
+    throw new Error('API response status එක true නොවේ.');
+  }
+  return body;
+}
+function nativeRows(session, rows, title, buttonText = 'Choose Option') {
+  return [{
+    text: buttonText,
+    sections: [{
+      title,
+      rows: rows.slice(0, 10).map((row, i) => ({
+        id: 'xnxx:' + session.id + ':' + (i + 1),
+        title: clean(row.title, 24),
+        description: clean(row.description || '', 72)
+      }))
+    }]
+  }];
+}
+async function sendNative(c, text, session, rows, title, buttonText) {
+  const payload = {
+    text,
+    footer: '✦ GOD VOIP MD',
+    nativeFlow: nativeRows(session, rows, title, buttonText)
+  };
+  const sent = await c.sock.sendMessage(c.jid, payload, { quoted: c.m });
+  const current = get(sessions, keyOf(c));
+  if (current?.id === session.id && sent?.key?.id) {
+    sessions.set(keyOf(c), { ...current, promptId: sent.key.id, at: Date.now() });
+  }
+  return sent;
+}
+function getContextInfo(message) {
+  let current = message || {};
+  for (let i = 0; i < 8 && current; i++) {
+    const context = current.extendedTextMessage?.contextInfo ||
+      current.imageMessage?.contextInfo || current.videoMessage?.contextInfo ||
+      current.documentMessage?.contextInfo || current.buttonsResponseMessage?.contextInfo ||
+      current.templateButtonReplyMessage?.contextInfo || current.listResponseMessage?.contextInfo ||
+      current.interactiveResponseMessage?.contextInfo || {};
+    if (context.stanzaId) return context;
+    current = current.ephemeralMessage?.message || current.viewOnceMessage?.message ||
+      current.viewOnceMessageV2?.message || current.documentWithCaptionMessage?.message ||
+      current.editedMessage?.message;
+  }
+  return {};
+}
+function parseSearch(body) {
+  const list = Array.isArray(body?.result) ? body.result : [];
+  return list.slice(0, 10).map((item, i) => ({
+    title: clean(item?.title, 150) || 'XNXX result ' + (i + 1),
+    url: safeHttps(item?.url),
+    thumb: safeHttps(item?.thumb),
+    meta: clean(item?.meta, 100)
+  }));
+}
+function parseDownloads(body) {
+  const result = body?.result;
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return [];
+  const options = [];
+  for (const quality of ['low', 'high']) {
+    const direct = safeHttps(result[quality]);
+    const saveUrl = safeHttps(result[quality === 'low' ? 'saveLow' : 'saveHigh']);
+    if (direct || saveUrl) {
+      options.push({
+        quality,
+        url: direct || saveUrl,
+        source: direct ? 'direct' : 'save',
+        label: quality === 'high' ? 'HD / High' : 'SD / Low'
+      });
+    }
+  }
+  return options;
+}
+function safeXnxxPage(value) {
+  const url = safeHttps(value);
+  if (!url) return '';
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host === 'xnxx.com' || host.endsWith('.xnxx.com') ? url : '';
+  } catch { return ''; }
+}
+async function downloadMedia(url) {
+  const safe = safeHttps(url);
+  if (!safe) throw new Error('Download URL එක valid HTTPS link එකක් නොවේ.');
+  // low/high may point directly to a CDN; saveLow/saveHigh start on SASA DEV and redirect to a media host.
+  // Accept HTTPS URLs from the API response and follow HTTPS redirects instead of requiring one hostname.
+  const response = await fetch(safe, {
+    headers: { accept: 'video/mp4, application/octet-stream, */*', 'user-agent': 'GOD-VOIP-MD/1.0' },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(180000)
+  });
+  if (!response.ok) throw new Error('Media server HTTP ' + response.status);
+  const finalUrl = new URL(response.url || safe);
+  if (finalUrl.protocol !== 'https:') throw new Error('Unsafe media redirect rejected.');
+  const type = (response.headers.get('content-type') || '').toLowerCase();
+  if (type.includes('text/html') || type.includes('application/json')) {
+    throw new Error('Save URL එකෙන් video file එක වෙනුවට webpage/API response එකක් ලැබුණා.');
+  }
+  const declared = Number(response.headers.get('content-length') || 0);
+  if (declared > MAX_MEDIA_BYTES) throw new Error('File එක 180 MB limit එක ඉක්මවයි. Direct save link එක භාවිත කරන්න.');
+  if (!response.body) throw new Error('Media response body එක හිස්.');
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of response.body) {
+    const part = Buffer.from(chunk);
+    total += part.length;
+    if (total > MAX_MEDIA_BYTES) throw new Error('File එක 180 MB limit එක ඉක්මවයි. Direct save link එක භාවිත කරන්න.');
+    chunks.push(part);
+  }
+  if (!total) throw new Error('Downloaded media file එක හිස්.');
+  const buffer = Buffer.concat(chunks, total);
+  const isMp4 = buffer.length >= 8 && buffer.toString('ascii', 4, 8) === 'ftyp';
+  if (!isMp4 && !type.includes('video/')) throw new Error('Server එකෙන් valid video media එකක් ලැබුණේ නැහැ.');
+  return { buffer, size: total };
+}
+async function deliver(c, session, option, format) {
+  await say(c, '⏳ *' + clean(session.title, 140) + '*\n🎞️ ' + option.label + '\nPreparing media…');
+  const file = await downloadMedia(option.url);
+  const safeName = clean(session.title, 90).replace(/[\\/:*?"<>|]/g, '_') || 'xnxx-video';
+  const caption = '🎬 *' + clean(session.title, 140) + '*\n🎥 *Quality:* ' + option.label +
+    '\n💾 *Size:* ' + (file.size / 1048576).toFixed(1) + ' MB\n✦ GOD VOIP MD';
+  if (format === 'video') {
+    await c.sock.sendMessage(c.jid, { video: file.buffer, mimetype: 'video/mp4', fileName: safeName + '.mp4', caption }, { quoted: c.m });
+  } else {
+    await c.sock.sendMessage(c.jid, { document: file.buffer, mimetype: 'video/mp4', fileName: safeName + '.mp4', caption }, { quoted: c.m });
+  }
+  await react(c, '✅');
+}
+
+export default {
+  name: 'xnxx',
+  aliases: ['xnxxsearch', 'xsearch'],
+  desc: '18+ XNXX search with native quality and media-format selection',
+  category: 'download',
+  ownerOnly: false,
+  hidden: false,
+
+  async run(c) {
+    const key = keyOf(c);
+    const query = clean(c.text, 120);
+    if (/^(18\+|yes|confirm|accept)$/i.test(query)) {
+      save(ageAccepted, key, { accepted: true });
+      return say(c, '🔞 *18+ access confirmed for this chat for 15 minutes.*\nUse: ' + c.prefix + 'xnxx <search query>');
+    }
+    if (!get(ageAccepted, key)) {
+      return say(c, '🔞 *18+ CONTENT GATE*\n\nමෙම command එක වැඩිහිටියන් සඳහා පමණයි. ඔබ වයස අවුරුදු 18 හෝ ඊට වැඩි නම් පමණක්:\n\n' + c.prefix + 'xnxx 18+\n\nConfirmation එක chat එකට පමණක් විනාඩි 15ක් වලංගුයි.');
+    }
+    if (!query) return say(c, '🔎 *XNXX SEARCH*\n\nUsage: ' + c.prefix + 'xnxx <query>\n\n> 🔞 18+ only • GOD VOIP MD');
+
+    try {
+      await say(c, '🔎 *XNXX Search*\nSearching: ' + query);
+      const body = await api('/api/adult/xnxx/search', { q: query });
+      const results = parseSearch(body);
+      if (!results.length) return say(c, '😕 Search results හමු වුණේ නැහැ.');
+      save(sessions, key, { mode: 'results', results, query });
+      const session = get(sessions, key);
+      const rows = results.map((item, i) => ({
+        title: (i + 1) + '. ' + item.title,
+        description: item.meta || 'Select this result'
+      }));
+      const text = '╭━━〔 🔞 XNXX SEARCH 〕━━╮\n\n🔎 *Query:* ' + query +
+        '\n📦 *Results:* ' + results.length + '\n\nNative menu එකෙන් video එක select කරන්න.\n⏳ Expires in 15 minutes\n\n> ✦ GOD VOIP MD';
+      await sendNative(c, text, session, rows, 'SEARCH RESULTS', 'Select Video');
+    } catch (error) {
+      console.error('[XNXX] Search:', error?.message || error);
+      await say(c, '❌ *XNXX Search Failed*\n' + clean(error?.message || 'Unknown error', 220));
+    }
+  },
+
+  async onMessage(c) {
+    const key = keyOf(c);
+    if (!get(ageAccepted, key)) return false;
+    const session = get(sessions, key);
+    if (!session) return false;
+    const value = String(c.text || '').trim();
+    const context = getContextInfo(c.m?.message);
+    if (context.stanzaId && session.promptId && context.stanzaId !== session.promptId) return false;
+
+    if (session.mode === 'await_url') {
+      const page = safeXnxxPage(value);
+      if (!page) {
+        if (/^https?:\/\//i.test(value)) {
+          await say(c, '❌ XNXX page URL එකක් පමණක් ලබාදෙන්න.');
+          return true;
+        }
+        return false;
+      }
+      session.sourceUrl = page;
+      session.mode = 'resolving';
+      session.at = Date.now();
+      try {
+        const body = await api('/api/adult/xnxx/download', { url: page });
+        const options = parseDownloads(body);
+        if (!options.length) return say(c, '❌ API එකෙන් low/high හෝ saveLow/saveHigh links ලැබුණේ නැහැ.');
+        save(sessions, key, { mode: 'formats', title: session.title, options });
+        const current = get(sessions, key);
+        const rows = [];
+        for (const option of options) {
+          rows.push({ title: option.label + ' • Video', description: 'Send as playable WhatsApp video' });
+          rows.push({ title: option.label + ' • Document', description: 'Send as MP4 file attachment' });
+        }
+        return sendNative(c, '╭━━〔 🎬 XNXX DOWNLOAD 〕━━╮\n\n*' + clean(session.title, 140) + '*\n\nQuality එක සහ delivery format එක තෝරන්න.', current, rows, 'QUALITY & FORMAT', 'Choose Format');
+      } catch (error) {
+        console.error('[XNXX] Resolve:', error?.message || error);
+        await say(c, '❌ Download resolve failed: ' + clean(error?.message || 'Unknown error', 220));
+        return true;
+      }
+    }
+
+    const match = value.match(/^xnxx:(\d+):(\d{1,2})$/);
+    if (!match && !/^\d{1,2}$/.test(value)) return false;
+    if (match && Number(match[1]) !== session.id) return false;
+    const index = Number(match ? match[2] : value) - 1;
+    if (session.busy) return true;
+    sessions.set(key, { ...session, busy: true, at: Date.now() });
+    try {
+      if (session.mode === 'results') {
+        const item = session.results[index];
+        if (!item) { await say(c, '❌ Invalid result selection.'); return true; }
+        if (!item.url) {
+          save(sessions, key, { mode: 'await_url', title: item.title, query: session.query });
+          await say(c, '⚠️ Search API එක මේ result එකට URL එකක් ලබාදුන්නේ නැහැ.\n\n*' + clean(item.title, 140) + '*\n\nමෙම video එකේ public XNXX page URL එක reply කරන්න. එවිට download API එකෙන් qualities resolve කරනවා.');
+          return true;
+        }
+        const page = safeXnxxPage(item.url);
+        if (!page) { await say(c, '❌ Search result එකේ valid XNXX page URL එකක් නැහැ.'); return true; }
+        const body = await api('/api/adult/xnxx/download', { url: page });
+        const options = parseDownloads(body);
+        if (!options.length) { await say(c, '❌ API එකෙන් download options ලැබුණේ නැහැ.'); return true; }
+        save(sessions, key, { mode: 'formats', title: item.title, options });
+        const current = get(sessions, key);
+        const rows = [];
+        for (const option of options) {
+          rows.push({ title: option.label + ' • Video', description: 'Send as playable WhatsApp video' });
+          rows.push({ title: option.label + ' • Document', description: 'Send as MP4 file attachment' });
+        }
+        await sendNative(c, '╭━━〔 🎬 XNXX DOWNLOAD 〕━━╮\n\n*' + clean(item.title, 140) + '*\n\nQuality එක සහ delivery format එක තෝරන්න.', current, rows, 'QUALITY & FORMAT', 'Choose Format');
+        return true;
+      }
+      if (session.mode === 'formats') {
+        const optionIndex = Math.floor(index / 2);
+        const option = session.options[optionIndex];
+        if (!option) { await say(c, '❌ Invalid quality selection.'); return true; }
+        const format = index % 2 === 0 ? 'video' : 'document';
+        await deliver(c, session, option, format);
+        return true;
+      }
+      return false;
+    } catch (error) {
+      console.error('[XNXX] Selection:', error?.stack || error);
+      await say(c, '❌ *XNXX Error*\n' + clean(error?.message || 'Unknown error', 220));
+      return true;
+    } finally {
+      const current = get(sessions, key);
+      if (current?.busy) sessions.set(key, { ...current, busy: false, at: Date.now() });
+    }
+  }
+};
