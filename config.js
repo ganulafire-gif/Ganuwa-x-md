@@ -13,7 +13,7 @@ export default {
     connectMode: 'pairing',
 
     // WhatsApp number in international format, digits only.
-    // BOT_NUMBER (or OWNER_NUMBER) — env takes precedence, original hardcoded value is the fallback.
+    // BOT_NUMBER / OWNER_NUMBER are supplied through GitHub Actions secrets.
     number: process.env.BOT_NUMBER || process.env.OWNER_NUMBER || '',
 
     // Set these in GitHub Actions Secrets. Never commit credentials.
@@ -25,7 +25,7 @@ export default {
     // A short pairing-code fragment such as "shavi&" is NOT a session.
     sessionId: process.env.SESSION_ID || process.env.SESSION_ID_1 || '',
 
-    owners: process.env.OWNER_NUMBER ? [process.env.OWNER_NUMBER] : [],
+    owners: process.env.OWNER_NUMBER || process.env.BOT_NUMBER ? [process.env.OWNER_NUMBER || process.env.BOT_NUMBER] : [],
     port: process.env.PORT || 8000,
     prefix: process.env.PREFIX || '.',
 
