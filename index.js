@@ -2053,8 +2053,8 @@ if (!MONGODB_URI) {
     }
 }
 
-if (NUMBER.length < 8) {
-    console.log('❌ config.js එකේ number එක දාන්න (country code එක්ක, "+" නැතුව).');
+if (NUMBER.length < 8 && !config.sessionId) {
+    console.log('❌ Pairing mode requires BOT_NUMBER or OWNER_NUMBER (international digits only). A valid SESSION_ID can connect without a phone number.');
     process.exit(1);
 }
 
