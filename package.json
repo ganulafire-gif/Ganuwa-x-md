@@ -1,7 +1,7 @@
 {
-  "name": "zero-md",
+  "name": "ganuwa-x-md",
   "version": "1.0.0",
-  "description": "Zero MD - WhatsApp bot with VoIP, media tools, and validated media handling.",
+  "description": "Ganuwa XMD - WhatsApp bot with VoIP and media tools.",
   "type": "module",
   "main": "index.js",
   "scripts": {
@@ -20,7 +20,7 @@
     "call-bot",
     "nodejs"
   ],
-  "author": "Shavendra Dampriya",
+  "author": "Ganuwa XMD",
   "license": "MIT",
   "engines": {
     "node": ">=18"
