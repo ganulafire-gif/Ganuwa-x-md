@@ -7,8 +7,12 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 
 const MAX_SESSIONS = Math.max(1, Math.min(11, Number(process.env.MAX_SESSIONS || 11)));
-const baseNumber = process.env.BOT_NUMBER || process.env.OWNER_NUMBER || '94707085822';
-if (!baseNumber) { console.error('❌ BOT_NUMBER (or OWNER_NUMBER) is not set. Set it as a GitHub Secret if you want to override the default.'); process.exit(1); }
+const baseNumber = process.env.BOT_NUMBER || process.env.OWNER_NUMBER || '';
+const hasAnySession = Array.from({ length: 11 }, (_, index) => process.env[index === 0 ? 'SESSION_ID' : `SESSION_ID_${index}`]).some(value => String(value || '').trim());
+if (!baseNumber && !hasAnySession) {
+    console.error('❌ Add SESSION_ID and optionally BOT_NUMBER / OWNER_NUMBER as GitHub Actions secrets.');
+    process.exit(1);
+}
 const baseKey = process.env.SESSION_KEY || 'god-voip-md';
 const sessions = [];
 const seenSessionFingerprints = new Map();
