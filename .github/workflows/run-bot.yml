@@ -40,14 +40,10 @@ jobs:
 
       - name: Check required secrets
         env:
-          BOT_NUMBER: ${{ secrets.BOT_NUMBER }}
-          OWNER_NUMBER: ${{ secrets.OWNER_NUMBER }}
-          MONGODB_URI: ${{ secrets.MONGODB_URI }}
           SESSION_ID: ${{ secrets.SESSION_ID }}
         run: |
-          test -n "$BOT_NUMBER" || test -n "$OWNER_NUMBER" || { echo "Add BOT_NUMBER or OWNER_NUMBER in Settings > Secrets and variables > Actions"; exit 1; }
-          test -n "$MONGODB_URI" || { echo "Add MONGODB_URI in repository Actions secrets"; exit 1; }
-          test -n "$SESSION_ID" || { echo "Add SESSION_ID in repository Actions secrets"; exit 1; }
+          test -n "$SESSION_ID" || { echo "Add SESSION_ID in Settings > Secrets and variables > Actions. A linked WhatsApp session is required to connect."; exit 1; }
+          echo "MongoDB is optional. Phone numbers are optional when a valid SESSION_ID is supplied."
 
       - name: Start WhatsApp bot
         env:
