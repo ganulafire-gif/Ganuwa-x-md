@@ -1,20 +1,20 @@
 // ============================================================
-// Zero MD - config.js
+// Ganuwa XMD - config.js
 // Secrets are supplied through the runtime environment only.
 // ============================================================
 
 export default {
-    botName: '𝗭𝖾𝗋𝗈 𝗠𝖣',
+    botName: 'ɢᴀɴᴜᴡᴀ xᴍᴅ',
     version: '1.0.1',
-    ownerName: 'Shavendra Dampriya',
-    developerName: 'Shavendra Dampriya',
-    ownerUrl: '',
-    repoUrl: 'https://github.com/cybernoxx-cdt/Whatsapp-new-bot-test-',
+    ownerName: process.env.OWNER_NAME || 'Ganuwa',
+    developerName: process.env.DEVELOPER_NAME || 'Ganuwa',
+    ownerUrl: process.env.OWNER_URL || '',
+    repoUrl: 'https://github.com/ganulafire-gif/Ganuwa-x-md',
     connectMode: 'pairing',
 
     // WhatsApp number in international format, digits only.
     // BOT_NUMBER (or OWNER_NUMBER) — env takes precedence, original hardcoded value is the fallback.
-    number: process.env.BOT_NUMBER || process.env.OWNER_NUMBER || '94707085822',
+    number: process.env.BOT_NUMBER || process.env.OWNER_NUMBER || '',
 
     // Set these in GitHub Actions Secrets. Never commit credentials.
     mongodbUri: process.env.MONGODB_URI || '',
@@ -25,9 +25,11 @@ export default {
     // A short pairing-code fragment such as "shavi&" is NOT a session.
     sessionId: process.env.SESSION_ID || process.env.SESSION_ID_1 || '',
 
-    owners: process.env.OWNER_NUMBER ? [process.env.OWNER_NUMBER] : ['94707085822'],
+    owners: process.env.OWNER_NUMBER ? [process.env.OWNER_NUMBER] : [],
     port: process.env.PORT || 8000,
     prefix: process.env.PREFIX || '.',
+
+    brandImageUrl: process.env.BRAND_IMAGE_URL || 'https://file.dnuz.top/lztmvz.jpeg',
 
     // Incoming one-to-one call media. Honours the documented env vars
     // (DEFAULT_AUDIO_URL / DEFAULT_VIDEO_URL, AUDIO_URL / VIDEO_URL aliases).
@@ -60,7 +62,7 @@ export default {
     texts: {
         fail: '⚠️ Call media playback failed. Media URL එක සහ FFmpeg/ffprobe logs පරීක්ෂා කරන්න.',
         ownerOnly: '🔒 Owner only.',
-        footer: '> ▰▱ 𝗭𝖾𝗋𝗈 𝗠𝖣 ▰▱',
+        footer: '> ▰▱ ɢᴀɴᴜᴡᴀ xᴍᴅ ▰▱',
     },
 
     voip: {
